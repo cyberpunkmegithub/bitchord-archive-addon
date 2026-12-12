@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.0.1",
+    "version": "1.1.0",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -170,26 +170,47 @@ def search(query, quality):
     safe = " ".join(safe.split())
     if not safe:
         return []
-    ia_query = (
+    base_query = (
         f"(title:({safe}) OR creator:({safe}) OR subject:({safe}))"
         " AND mediatype:audio AND -creator:(news on air)"
     )
-    params = urllib.parse.urlencode(
-        {
-            "q": ia_query,
-            "fl[]": ["identifier", "title", "creator"],
-            "rows": 8,
-            "page": 1,
-            "output": "json",
-        },
-        doseq=True,
-    )
-    data = fetch_json(f"https://archive.org/advancedsearch.php?{params}")
-    docs = (data.get("response") or {}).get("docs") or []
+
+    def fetch_docs(ia_query, rows=8):
+        params = urllib.parse.urlencode(
+            {
+                "q": ia_query,
+                "fl[]": ["identifier", "title", "creator"],
+                "rows": rows,
+                "page": 1,
+                "output": "json",
+            },
+            doseq=True,
+        )
+        data = fetch_json(f"https://archive.org/advancedsearch.php?{params}")
+        return (data.get("response") or {}).get("docs") or []
+
+    def tracks_for(docs):
+        out = []
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for item in pool.map(lambda d: item_tracks(d, quality), docs):
+                out.extend(item)
+        return out
+
     tracks = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for item in pool.map(lambda d: item_tracks(d, quality), docs):
-            tracks.extend(item)
+    seen = set()
+    if quality == "lossless":
+        # FLAC-first: items that actually carry FLAC, before the general mix.
+        for track in tracks_for(fetch_docs(base_query + " AND format:(FLAC)")):
+            if track["id"] not in seen:
+                seen.add(track["id"])
+                tracks.append(track)
+    if len(tracks) < 15:
+        for track in tracks_for(fetch_docs(base_query)):
+            if track["id"] not in seen:
+                seen.add(track["id"])
+                tracks.append(track)
+    if quality == "lossless":
+        tracks.sort(key=lambda t: 0 if t["audioQuality"] == "LOSSLESS" else 1)
     return tracks[:30]
 
 
