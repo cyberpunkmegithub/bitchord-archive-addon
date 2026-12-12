@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.2.0",
+    "version": "1.2.1",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -50,7 +50,7 @@ AUDIO_EXTS = {
     ".opus": ("opus", "HIGH"),
     ".m4a": ("aac", "HIGH"),
 }
-UA = {"User-Agent": "CyberPunkArchive/1.2 (BitChord addon; contact via GitHub cyberpunkmegithub)"}
+UA = {"User-Agent": "CyberPunkArchive/1.2.1 (BitChord addon; contact via GitHub cyberpunkmegithub)"}
 
 import time
 
@@ -241,18 +241,36 @@ def search(query, quality):
         return hit[1]
     tracks = _search_once(query, quality)
     words = query.split()
+
+    def collapse(text):
+        # Indian-title spelling varies: Sreeraagamo vs Sreeragamo.
+        for double, single in (("aa", "a"), ("oo", "o")):
+            text = text.replace(double, single).replace(double.upper(), single.upper())
+        return text
+
     variants = []
-    for keep in (3, 2):
-        if len(words) > keep:
+    for keep in (3, 2, 1):
+        if len(words) > keep or keep == 1:
             variants.append(" ".join(words[:keep]))
+            variants.append(collapse(" ".join(words[:keep])))
     if len(words) >= 2:
         variants.append(words[0] + words[1])  # "Ila Venil" -> "Ilavenil"
     if words:
-        variants.append(max(words, key=len))
+        variants.append(collapse(max(words, key=len)))
+    seen_variants = {query.strip().lower()}
+    todo = []
     for variant in variants:
-        if tracks:
-            break
-        tracks = _search_once(variant, quality)
+        if variant.strip().lower() in seen_variants:
+            continue
+        seen_variants.add(variant.strip().lower())
+        todo.append(variant)
+    if not tracks and todo:
+        # Run spelling/word-drop variants in parallel; first hit wins.
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
+            for result in pool.map(lambda v: _search_once(v, quality), todo):
+                if result:
+                    tracks = result
+                    break
     _SEARCH_CACHE[key] = (time.time(), tracks)
     return tracks
 
