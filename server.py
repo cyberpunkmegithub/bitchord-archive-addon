@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.2.3",
+    "version": "1.2.4",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -178,11 +178,15 @@ def item_tracks(doc, quality):
     return tracks
 
 
-def _search_once(query, quality):
+def _search_once(query, quality, flac_only=False):
     q = query.strip()
     if not q:
         return []
-    safe = re.sub(r'[\\"+\-!(){}[\]^~*?:/]', " ", q)
+    # Keep a trailing ~ (Archive fuzzy term, e.g. Premodharanaai~ matches
+    # Premodaranayi); strip every other Lucene operator character.
+    safe = re.sub(r'[\\"+\-!(){}[\]^*?:/]', " ", q)
+    safe = re.sub(r"~(?=\w)", " ", safe)
+    safe = re.sub(r"(?<=\s)~", " ", safe)
     safe = " ".join(safe.split())
     if not safe:
         return []
@@ -222,7 +226,7 @@ def _search_once(query, quality):
             if track["id"] not in seen:
                 seen.add(track["id"])
                 tracks.append(track)
-        if len(tracks) < 12:
+        if len(tracks) < 12 and not flac_only:
             for track in tracks_for(fetch_docs(base_query)):
                 if track["id"] not in seen:
                     seen.add(track["id"])
@@ -265,6 +269,10 @@ def search(query, quality):
         variants.append(words[0] + words[1])  # "Ila Venil" -> "Ilavenil"
     if words:
         variants.append(collapse(max(words, key=len)))
+        # Fuzzy first/longest word: transliteration spellings differ
+        # (Premodharanaai vs Premodaranayi), Archive fuzzy search bridges it.
+        variants.append(words[0] + "~")
+        variants.append(max(words, key=len) + "~")
     seen_variants = {query.strip().lower()}
     todo = []
     for variant in variants:
@@ -275,7 +283,7 @@ def search(query, quality):
     if not tracks and todo:
         # Run spelling/word-drop variants in parallel; first hit wins.
         with ThreadPoolExecutor(max_workers=min(4, len(todo))) as pool:
-            for result in pool.map(lambda v: _search_once(v, quality), todo):
+            for result in pool.map(lambda v: _search_once(v, quality, flac_only=(quality == "lossless")), todo):
                 if result:
                     tracks = result
                     break
