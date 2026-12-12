@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.2.2",
+    "version": "1.2.3",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -95,10 +95,21 @@ def parse_duration(value):
 
 def clean_title(filename, file_title):
     if file_title:
-        return os.path.basename(str(file_title).strip())
-    name = re.sub(r"\.[a-z0-9]+$", "", os.path.basename(filename), flags=re.I)
-    name = re.sub(r"^\d+[\s._-]+", "", name)
-    return name.replace("_", " ").strip() or filename
+        name = os.path.basename(str(file_title).strip())
+    else:
+        name = re.sub(r"\.[a-z0-9]+$", "", os.path.basename(filename), flags=re.I)
+        name = re.sub(r"^\d+[\s._-]+", "", name)
+        name = name.replace("_", " ").strip() or filename
+    # Strip Archive uploader junk so BitChord title matching can succeed:
+    # "Pavithram  Sreeragamo - High Quality Audio - Sharreth" -> "Pavithram Sreeragamo"
+    name = re.sub(r"\s+", " ", name)
+    name = re.sub(
+        r"\s*-\s*(high quality audio|flac quality|flac|hd audio|audio song|full song|lyrical video|official audio|official video|malayalam songs|tamil songs|hindi songs)\b.*$",
+        "",
+        name,
+        flags=re.I,
+    )
+    return name.strip(" -") or filename
 
 
 def pick_files(files, quality):
