@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -170,7 +170,10 @@ def search(query, quality):
     safe = " ".join(safe.split())
     if not safe:
         return []
-    ia_query = f"(title:({safe}) OR creator:({safe})) AND mediatype:audio"
+    ia_query = (
+        f"(title:({safe}) OR creator:({safe}) OR subject:({safe}))"
+        " AND mediatype:audio AND -creator:(news on air)"
+    )
     params = urllib.parse.urlencode(
         {
             "q": ia_query,
