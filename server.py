@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -50,7 +50,12 @@ AUDIO_EXTS = {
     ".opus": ("opus", "HIGH"),
     ".m4a": ("aac", "HIGH"),
 }
-UA = {"User-Agent": "CyberPunkArchive/1.0 (BitChord addon; contact via GitHub cyberpunkmegithub)"}
+UA = {"User-Agent": "CyberPunkArchive/1.2 (BitChord addon; contact via GitHub cyberpunkmegithub)"}
+
+import time
+
+_SEARCH_CACHE = {}
+_CACHE_TTL = 600  # seconds; BitChord caches searches 10 minutes too
 
 
 def fetch_json(url, timeout=15):
@@ -162,7 +167,7 @@ def item_tracks(doc, quality):
     return tracks
 
 
-def search(query, quality):
+def _search_once(query, quality):
     q = query.strip()
     if not q:
         return []
@@ -199,12 +204,22 @@ def search(query, quality):
     tracks = []
     seen = set()
     if quality == "lossless":
-        # FLAC-first: items that actually carry FLAC, before the general mix.
-        for track in tracks_for(fetch_docs(base_query + " AND format:(FLAC)")):
+        # FLAC-first: fetch FLAC items and the general mix in parallel,
+        # then merge FLAC tracks ahead of the rest.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            flac_future = pool.submit(fetch_docs, base_query + " AND format:(FLAC)")
+            general_future = pool.submit(fetch_docs, base_query)
+            flac_docs, general_docs = flac_future.result(), general_future.result()
+        for track in tracks_for(flac_docs):
             if track["id"] not in seen:
                 seen.add(track["id"])
                 tracks.append(track)
-    if len(tracks) < 15:
+        if len(tracks) < 15:
+            for track in tracks_for(general_docs):
+                if track["id"] not in seen:
+                    seen.add(track["id"])
+                    tracks.append(track)
+    else:
         for track in tracks_for(fetch_docs(base_query)):
             if track["id"] not in seen:
                 seen.add(track["id"])
@@ -212,6 +227,34 @@ def search(query, quality):
     if quality == "lossless":
         tracks.sort(key=lambda t: 0 if t["audioQuality"] == "LOSSLESS" else 1)
     return tracks[:30]
+
+
+def search(query, quality):
+    """Cached search with word-drop fallback.
+
+    BitChord matching queries can be long (title + artists), which the
+    Archive ANDs into zero results. Retry with fewer words until hits.
+    """
+    key = (query.strip().lower(), quality)
+    hit = _SEARCH_CACHE.get(key)
+    if hit and time.time() - hit[0] < _CACHE_TTL:
+        return hit[1]
+    tracks = _search_once(query, quality)
+    words = query.split()
+    variants = []
+    for keep in (3, 2):
+        if len(words) > keep:
+            variants.append(" ".join(words[:keep]))
+    if len(words) >= 2:
+        variants.append(words[0] + words[1])  # "Ila Venil" -> "Ilavenil"
+    if words:
+        variants.append(max(words, key=len))
+    for variant in variants:
+        if tracks:
+            break
+        tracks = _search_once(variant, quality)
+    _SEARCH_CACHE[key] = (time.time(), tracks)
+    return tracks
 
 
 class Handler(BaseHTTPRequestHandler):
