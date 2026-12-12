@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.2.1",
+    "version": "1.2.2",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -204,18 +204,15 @@ def _search_once(query, quality):
     tracks = []
     seen = set()
     if quality == "lossless":
-        # FLAC-first: fetch FLAC items and the general mix in parallel,
-        # then merge FLAC tracks ahead of the rest.
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            flac_future = pool.submit(fetch_docs, base_query + " AND format:(FLAC)")
-            general_future = pool.submit(fetch_docs, base_query)
-            flac_docs, general_docs = flac_future.result(), general_future.result()
-        for track in tracks_for(flac_docs):
+        # FLAC first; only pay for the general query when FLAC is thin.
+        # Matching queries usually resolve on the FLAC pass alone, which
+        # keeps BitChord's quality-upgrade wait short.
+        for track in tracks_for(fetch_docs(base_query + " AND format:(FLAC)")):
             if track["id"] not in seen:
                 seen.add(track["id"])
                 tracks.append(track)
-        if len(tracks) < 15:
-            for track in tracks_for(general_docs):
+        if len(tracks) < 12:
+            for track in tracks_for(fetch_docs(base_query)):
                 if track["id"] not in seen:
                     seen.add(track["id"])
                     tracks.append(track)
