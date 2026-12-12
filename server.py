@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Cyber Punk Archive - a BitChord addon server backed by the Internet Archive.
+
+Routes (BitChord addon protocol):
+  GET /manifest.json   addon identity + capabilities
+  GET /search?q=...    track search over archive.org audio items
+  GET /stream/{id}     playable file URL for a track id from /search
+  GET /health          keep-alive ping
+
+Only free/legal Internet Archive audio is served. No dependencies:
+Python 3 standard library only, so it runs anywhere (Render free tier).
+"""
+import base64
+import json
+import os
+import re
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MANIFEST = {
+    "id": "io.github.cyberpunkmegithub.archive-addon",
+    "name": "Cyber Punk Archive",
+    "version": "1.0.0",
+    "resources": ["search", "stream"],
+    "allowDownloads": 1,
+    "checkValidLossless": 0,
+    "settings": [
+        {
+            "key": "quality",
+            "type": "select",
+            "label": "Audio quality",
+            "default": "lossless",
+            "options": [
+                {"value": "lossless", "label": "Lossless (FLAC when available)"},
+                {"value": "high", "label": "High (MP3)"},
+                {"value": "low", "label": "Low (small MP3)"},
+            ],
+        }
+    ],
+}
+
+AUDIO_EXTS = {
+    ".flac": ("flac", "LOSSLESS"),
+    ".wav": ("wav", "LOSSLESS"),
+    ".aiff": ("aiff", "LOSSLESS"),
+    ".mp3": ("mp3", "HIGH"),
+    ".ogg": ("ogg", "HIGH"),
+    ".opus": ("opus", "HIGH"),
+    ".m4a": ("aac", "HIGH"),
+}
+UA = {"User-Agent": "CyberPunkArchive/1.0 (BitChord addon; contact via GitHub cyberpunkmegithub)"}
+
+
+def fetch_json(url, timeout=15):
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def encode_id(identifier, filename):
+    raw = json.dumps([identifier, filename]).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def decode_id(track_id):
+    pad = "=" * (-len(track_id) % 4)
+    identifier, filename = json.loads(base64.urlsafe_b64decode(track_id + pad))
+    return identifier, filename
+
+
+def parse_duration(value):
+    """Archive file 'length' is seconds or mm:ss / hh:mm:ss."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    parts = str(value).split(":")
+    try:
+        secs = 0.0
+        for part in parts:
+            secs = secs * 60 + float(part)
+        return secs
+    except ValueError:
+        return None
+
+
+def clean_title(filename, file_title):
+    if file_title:
+        return os.path.basename(str(file_title).strip())
+    name = re.sub(r"\.[a-z0-9]+$", "", os.path.basename(filename), flags=re.I)
+    name = re.sub(r"^\d+[\s._-]+", "", name)
+    return name.replace("_", " ").strip() or filename
+
+
+def pick_files(files, quality):
+    """Choose one file per track stem, preferring the requested quality."""
+    by_stem = {}
+    for f in files:
+        name = f.get("name", "")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in AUDIO_EXTS:
+            continue
+        if "_sample." in name.lower() or "preview" in os.path.basename(name).lower():
+            continue  # 30-second preview copies, not full tracks
+        # Basename stem: archive items often carry a 30s preview copy in a
+        # subfolder with the same file name as the full track.
+        stem = os.path.splitext(os.path.basename(name))[0].lower()
+        by_stem.setdefault(stem, []).append(f)
+
+    def rank(f):
+        ext = os.path.splitext(f["name"])[1].lower()
+        size = int(f.get("size") or 0)
+        duration = parse_duration(f.get("length")) or 0
+        if quality == "low":
+            order = {".mp3": 0, ".ogg": 1, ".opus": 1, ".m4a": 2, ".flac": 3, ".wav": 4, ".aiff": 4}
+            return (order.get(ext, 5), -duration, size)
+        if quality == "high":
+            order = {".mp3": 0, ".m4a": 1, ".ogg": 2, ".opus": 2, ".flac": 3, ".wav": 4, ".aiff": 4}
+            return (order.get(ext, 5), -duration, -size)
+        order = {".flac": 0, ".wav": 1, ".aiff": 1, ".mp3": 2, ".m4a": 3, ".ogg": 3, ".opus": 3}
+        return (order.get(ext, 5), -duration, -size)
+
+    chosen = []
+    for stem in sorted(by_stem):
+        chosen.append(sorted(by_stem[stem], key=rank)[0])
+    return chosen
+
+
+def item_tracks(doc, quality):
+    identifier = doc["identifier"]
+    try:
+        meta = fetch_json(f"https://archive.org/metadata/{urllib.parse.quote(identifier)}")
+    except Exception:
+        return []
+    files = meta.get("files") or []
+    md = meta.get("metadata") or {}
+    creator = doc.get("creator") or md.get("creator") or ""
+    if isinstance(creator, list):
+        creator = ", ".join(str(c) for c in creator)
+    album = doc.get("title") or md.get("title") or identifier
+    tracks = []
+    for f in pick_files(files, quality)[:10]:
+        ext = os.path.splitext(f["name"])[1].lower()
+        codec, tier = AUDIO_EXTS[ext]
+        track = {
+            "id": encode_id(identifier, f["name"]),
+            "title": clean_title(f["name"], f.get("title")),
+            "artist": str(creator),
+            "album": str(album),
+            "artworkURL": f"https://archive.org/services/img/{urllib.parse.quote(identifier)}",
+            "format": codec,
+            "audioQuality": tier,
+        }
+        duration = parse_duration(f.get("length"))
+        if duration:
+            track["duration"] = duration
+        tracks.append(track)
+    return tracks
+
+
+def search(query, quality):
+    q = query.strip()
+    if not q:
+        return []
+    safe = re.sub(r'[\\"+\-!(){}[\]^~*?:/]', " ", q)
+    safe = " ".join(safe.split())
+    if not safe:
+        return []
+    ia_query = f"(title:({safe}) OR creator:({safe})) AND mediatype:audio"
+    params = urllib.parse.urlencode(
+        {
+            "q": ia_query,
+            "fl[]": ["identifier", "title", "creator"],
+            "rows": 8,
+            "page": 1,
+            "output": "json",
+        },
+        doseq=True,
+    )
+    data = fetch_json(f"https://archive.org/advancedsearch.php?{params}")
+    docs = (data.get("response") or {}).get("docs") or []
+    tracks = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for item in pool.map(lambda d: item_tracks(d, quality), docs):
+            tracks.extend(item)
+    return tracks[:30]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        print("%s %s" % (self.command, self.path), flush=True)
+
+    def send_json(self, obj, status=200):
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        path = url.path.rstrip("/") or "/"
+        params = urllib.parse.parse_qs(url.query)
+        quality = (params.get("quality") or ["lossless"])[0].lower()
+        if quality not in ("lossless", "high", "low"):
+            quality = "lossless"
+        try:
+            if path == "/manifest.json":
+                return self.send_json(MANIFEST)
+            if path in ("/", "/health"):
+                return self.send_json(
+                    {"ok": True, "name": MANIFEST["name"], "version": MANIFEST["version"],
+                     "manifest": "/manifest.json"}
+                )
+            if path == "/search":
+                query = (params.get("q") or [""])[0]
+                return self.send_json({"tracks": search(query, quality)})
+            if path.startswith("/stream/"):
+                track_id = urllib.parse.unquote(path[len("/stream/"):])
+                try:
+                    identifier, filename = decode_id(track_id)
+                except Exception:
+                    return self.send_json({"error": "bad track id"}, 404)
+                ext = os.path.splitext(filename)[1].lower()
+                codec, tier = AUDIO_EXTS.get(ext, ("mp3", "HIGH"))
+                media = (
+                    "https://archive.org/download/"
+                    + urllib.parse.quote(identifier)
+                    + "/"
+                    + urllib.parse.quote(filename)
+                )
+                return self.send_json(
+                    {
+                        "url": media,
+                        "format": codec,
+                        "quality": "Lossless" if tier == "LOSSLESS" else "High",
+                        "codec": codec,
+                        "container": ext.lstrip(".") or codec,
+                        "manifest": "none",
+                        "encrypted": False,
+                    }
+                )
+            return self.send_json({"error": "not found"}, 404)
+        except Exception as exc:  # keep the addon alive on upstream hiccups
+            print("error:", exc, flush=True)
+            if path == "/search":
+                return self.send_json({"tracks": []})
+            return self.send_json({"error": "upstream error"}, 502)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8000"))
+    print(f"Cyber Punk Archive listening on {port}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
