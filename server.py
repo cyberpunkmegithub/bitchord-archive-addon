@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.2.4",
+    "version": "1.2.5",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -109,7 +109,14 @@ def clean_title(filename, file_title):
         name,
         flags=re.I,
     )
-    return name.strip(" -") or filename
+    name = name.strip(" -") or filename
+    # Known Archive titles whose film-name prefix / spelling makes
+    # BitChord/Auris matching reject an otherwise exact recording.
+    aliases = {
+        "pavithram sreeragamo": "Sreeraagamo Thedunnu",
+        "premodaranayi": "Premodharanaai Anayoo Nadha",
+    }
+    return aliases.get(name.lower(), name)
 
 
 def pick_files(files, quality):
@@ -165,7 +172,7 @@ def item_tracks(doc, quality):
         track = {
             "id": encode_id(identifier, f["name"]),
             "title": clean_title(f["name"], f.get("title")),
-            "artist": str(creator),
+            "artist": str(creator).title() if str(creator).isupper() else str(creator),
             "album": str(album),
             "artworkURL": f"https://archive.org/services/img/{urllib.parse.quote(identifier)}",
             "format": codec,
