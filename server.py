@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.2.5",
+    "version": "1.3.0",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -50,7 +50,7 @@ AUDIO_EXTS = {
     ".opus": ("opus", "HIGH"),
     ".m4a": ("aac", "HIGH"),
 }
-UA = {"User-Agent": "CyberPunkArchive/1.2.1 (BitChord addon; contact via GitHub cyberpunkmegithub)"}
+UA = {"User-Agent": "CyberPunkArchive/1.3.0 (BitChord addon; contact via GitHub cyberpunkmegithub)"}
 
 import time
 
@@ -294,8 +294,71 @@ def search(query, quality):
                 if result:
                     tracks = result
                     break
+    # Jamendo MP3s join after Archive results (FLAC stays first).
+    seen_ids = {t["id"] for t in tracks}
+    for track in jamendo_search(query, quality):
+        if track["id"] not in seen_ids:
+            tracks.append(track)
+    tracks = tracks[:30]
     _SEARCH_CACHE[key] = (time.time(), tracks)
     return tracks
+
+JAMENDO_CLIENT_ID = os.environ.get("JAMENDO_CLIENT_ID", "").strip()
+
+
+def jamendo_search(query, quality):
+    """Jamendo Creative Commons MP3 catalogue (needs free client_id).
+
+    Set JAMENDO_CLIENT_ID in the server environment (Render env var).
+    Without it this source stays off and Archive results are unchanged.
+    """
+    if not JAMENDO_CLIENT_ID or not query.strip():
+        return []
+    audioformat = "mp32"  # Jamendo always 320kbps MP3, no low tier
+    params = urllib.parse.urlencode({
+        "client_id": JAMENDO_CLIENT_ID,
+        "format": "json",
+        "limit": 20,
+        "search": query.strip(),
+        "audioformat": audioformat,
+        "order": "relevance",
+    })
+    try:
+        data = fetch_json(f"https://api.jamendo.com/v3.0/tracks/?{params}", timeout=10)
+    except Exception:
+        return []
+    tracks = []
+    for t in data.get("results") or []:
+        if not t.get("audio"):
+            continue
+        track = {
+            "id": encode_id("jamendo", f"{t['id']}.{audioformat}"),
+            "title": t.get("name") or "Unknown",
+            "artist": t.get("artist_name") or "",
+            "album": t.get("album_name") or "Jamendo",
+            "artworkURL": t.get("album_image") or t.get("image") or "",
+            "format": "mp3",
+            "audioQuality": "HIGH",
+        }
+        if t.get("duration"):
+            track["duration"] = float(t["duration"])
+        tracks.append(track)
+    return tracks
+
+
+def jamendo_stream(filename):
+    track_id, _, audioformat = filename.rpartition(".")
+    if not JAMENDO_CLIENT_ID or not track_id.isdigit():
+        return None
+    params = urllib.parse.urlencode({
+        "client_id": JAMENDO_CLIENT_ID,
+        "format": "json",
+        "id": track_id,
+        "audioformat": audioformat or "mp32",
+    })
+    data = fetch_json(f"https://api.jamendo.com/v3.0/tracks/?{params}", timeout=10)
+    results = data.get("results") or []
+    return results[0].get("audio") if results else None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -339,6 +402,15 @@ class Handler(BaseHTTPRequestHandler):
                     identifier, filename = decode_id(track_id)
                 except Exception:
                     return self.send_json({"error": "bad track id"}, 404)
+                if identifier == "jamendo":
+                    media = jamendo_stream(filename)
+                    if not media:
+                        return self.send_json({"error": "jamendo track unavailable"}, 404)
+                    return self.send_json({
+                        "url": media, "format": "mp3", "quality": "High",
+                        "codec": "mp3", "container": "mp3",
+                        "manifest": "none", "encrypted": False,
+                    })
                 ext = os.path.splitext(filename)[1].lower()
                 codec, tier = AUDIO_EXTS.get(ext, ("mp3", "HIGH"))
                 media = (
