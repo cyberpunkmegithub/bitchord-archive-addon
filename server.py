@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -294,11 +294,14 @@ def search(query, quality):
                 if result:
                     tracks = result
                     break
-    # Jamendo MP3s join after Archive results (FLAC stays first).
+    # Jamendo MP3s join after Archive results (FLAC stays first), but
+    # reserve slots for them: Archive alone can fill all 30, which
+    # would silently cut every Jamendo track off the end.
+    jamendo_tracks = jamendo_search(query, quality)
     seen_ids = {t["id"] for t in tracks}
-    for track in jamendo_search(query, quality):
-        if track["id"] not in seen_ids:
-            tracks.append(track)
+    jamendo_tracks = [t for t in jamendo_tracks if t["id"] not in seen_ids]
+    if jamendo_tracks:
+        tracks = tracks[:20] + jamendo_tracks[:10]
     tracks = tracks[:30]
     _SEARCH_CACHE[key] = (time.time(), tracks)
     return tracks
@@ -321,11 +324,18 @@ def jamendo_search(query, quality):
         "limit": 20,
         "search": query.strip(),
         "audioformat": audioformat,
-        "order": "relevance",
     })
     try:
         data = fetch_json(f"https://api.jamendo.com/v3.0/tracks/?{params}", timeout=10)
-    except Exception:
+    except Exception as exc:
+        print("jamendo search failed:", exc, flush=True)
+        return []
+    headers = data.get("headers") or {}
+    if headers.get("status") not in (None, "success"):
+        # Log Jamendo's own error (never the client_id) so a bad key
+        # is distinguishable from an empty catalogue result.
+        print("jamendo api error:", headers.get("code"),
+              headers.get("error_message"), flush=True)
         return []
     tracks = []
     for t in data.get("results") or []:
@@ -391,7 +401,8 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/health"):
                 return self.send_json(
                     {"ok": True, "name": MANIFEST["name"], "version": MANIFEST["version"],
-                     "manifest": "/manifest.json"}
+                     "manifest": "/manifest.json",
+                     "jamendo_configured": bool(JAMENDO_CLIENT_ID)}
                 )
             if path == "/search":
                 query = (params.get("q") or [""])[0]
