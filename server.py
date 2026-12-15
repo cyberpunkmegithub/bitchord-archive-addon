@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.3.1",
+    "version": "1.3.2",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -307,6 +307,7 @@ def search(query, quality):
     return tracks
 
 JAMENDO_CLIENT_ID = os.environ.get("JAMENDO_CLIENT_ID", "").strip()
+_JAMENDO_LAST = {"error": None, "results": None}
 
 
 def jamendo_search(query, quality):
@@ -328,15 +329,19 @@ def jamendo_search(query, quality):
     try:
         data = fetch_json(f"https://api.jamendo.com/v3.0/tracks/?{params}", timeout=10)
     except Exception as exc:
+        _JAMENDO_LAST["error"] = f"request failed: {exc}"
         print("jamendo search failed:", exc, flush=True)
         return []
     headers = data.get("headers") or {}
     if headers.get("status") not in (None, "success"):
         # Log Jamendo's own error (never the client_id) so a bad key
         # is distinguishable from an empty catalogue result.
+        _JAMENDO_LAST["error"] = f"{headers.get('code')}: {headers.get('error_message')}"
         print("jamendo api error:", headers.get("code"),
               headers.get("error_message"), flush=True)
         return []
+    _JAMENDO_LAST["error"] = None
+    _JAMENDO_LAST["results"] = len(data.get("results") or [])
     tracks = []
     for t in data.get("results") or []:
         if not t.get("audio"):
@@ -402,7 +407,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(
                     {"ok": True, "name": MANIFEST["name"], "version": MANIFEST["version"],
                      "manifest": "/manifest.json",
-                     "jamendo_configured": bool(JAMENDO_CLIENT_ID)}
+                     "jamendo_configured": bool(JAMENDO_CLIENT_ID), "jamendo_last": _JAMENDO_LAST}
                 )
             if path == "/search":
                 query = (params.get("q") or [""])[0]
