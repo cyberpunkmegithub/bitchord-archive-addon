@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MANIFEST = {
     "id": "io.github.cyberpunkmegithub.archive-addon",
     "name": "Cyber Punk Archive",
-    "version": "1.3.2",
+    "version": "1.3.3",
     "resources": ["search", "stream"],
     "allowDownloads": 1,
     "checkValidLossless": 0,
@@ -258,7 +258,14 @@ def search(query, quality):
     hit = _SEARCH_CACHE.get(key)
     if hit and time.time() - hit[0] < _CACHE_TTL:
         return hit[1]
-    tracks = _search_once(query, quality)
+    # Jamendo runs in parallel with Archive: sequentially it only
+    # started after Archive's slow search finished, so Auris could
+    # time out / trim before Jamendo tracks ever arrived.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        archive_future = pool.submit(_search_once, query, quality)
+        jamendo_future = pool.submit(jamendo_search, query, quality)
+        tracks = archive_future.result()
+        jamendo_tracks = jamendo_future.result()
     words = query.split()
 
     def collapse(text):
@@ -297,11 +304,15 @@ def search(query, quality):
     # Jamendo MP3s join after Archive results (FLAC stays first), but
     # reserve slots for them: Archive alone can fill all 30, which
     # would silently cut every Jamendo track off the end.
-    jamendo_tracks = jamendo_search(query, quality)
     seen_ids = {t["id"] for t in tracks}
     jamendo_tracks = [t for t in jamendo_tracks if t["id"] not in seen_ids]
     if jamendo_tracks:
-        tracks = tracks[:20] + jamendo_tracks[:10]
+        # Interleave, don't append at 21-30: BitChord/Auris trims
+        # addon results, so Jamendo at the tail was never seen.
+        # Archive FLAC still leads; first Jamendo lands at #6.
+        tracks = (tracks[:5] + jamendo_tracks[:5]
+                  + tracks[5:15] + jamendo_tracks[5:10]
+                  + tracks[15:20])
     tracks = tracks[:30]
     _SEARCH_CACHE[key] = (time.time(), tracks)
     return tracks
